@@ -6,12 +6,25 @@ const Database = require('better-sqlite3');
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'wallet.db');
 
-// Demo hashing: scrypt with one fixed application salt, so the stored value is
-// deterministic and the login query can compare it as text. A real app should
-// use a per-user salt (bcrypt / argon2) - that part is out of scope here.
-const APP_SALT = 'payslip-demo-app-salt';
-function hashPassword(password) {
-  return crypto.scryptSync(String(password), APP_SALT, 32).toString('hex');
+// Password hashing: scrypt with a random per-user salt. The stored value is
+// "scrypt$<salt>$<hash>"; the salt is unique to each account, so two users with
+// the same password get different hashes.
+const LEGACY_SALT = 'payslip-demo-app-salt';
+function hashPassword(password, salt) {
+  const useSalt = salt || crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(password), useSalt, 32).toString('hex');
+  return `scrypt$${useSalt}$${hash}`;
+}
+function verifyPassword(password, stored) {
+  if (!stored) return false;
+  const parts = String(stored).split('$');
+  if (parts.length === 3 && parts[0] === 'scrypt') {
+    const hash = crypto.scryptSync(String(password), parts[1], 32).toString('hex');
+    return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(parts[2], 'hex'));
+  }
+  // legacy rows written with the old fixed salt
+  const legacy = crypto.scryptSync(String(password), LEGACY_SALT, 32).toString('hex');
+  return legacy === stored;
 }
 
 function openDb() {
@@ -59,6 +72,13 @@ function openDb() {
       to_account_id INTEGER NOT NULL,
       amount INTEGER NOT NULL,
       note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      ip TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
     );
   `);
@@ -118,4 +138,4 @@ if (require.main === module) {
   console.log('Database ready at ' + DB_PATH);
 }
 
-module.exports = { db, hashPassword, reset, DB_PATH };
+module.exports = { db, hashPassword, verifyPassword, reset, DB_PATH };

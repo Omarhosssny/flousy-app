@@ -2,7 +2,8 @@
 const path = require('path');
 const express = require('express');
 const session = require('express-session');
-const { db, hashPassword } = require('./db');
+const crypto = require('crypto');
+const { db, hashPassword, verifyPassword } = require('./db');
 const views = require('./views');
 
 // ---------------------------------------------------------------------------
@@ -16,6 +17,7 @@ const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const app = express();
+app.set('trust proxy', 1);          // Render terminates TLS in front of us
 app.use(express.urlencoded({ extended: false }));
 // Strip invisible bidi / zero-width characters that ride along with a paste on
 // an RTL page; they are never part of a real address or password.
@@ -26,8 +28,81 @@ app.use(session({
   secret: process.env.SESSION_SECRET || 'payslip-demo-session-secret',
   resave: false,
   saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax' },
+  name: 'flousy.sid',
+  // secure: true in every real deployment (HTTPS). COOKIE_INSECURE=1 is only for
+  // running over plain HTTP on localhost during development.
+  cookie: { httpOnly: true, sameSite: 'lax', secure: process.env.COOKIE_INSECURE !== '1', maxAge: 1000 * 60 * 60 * 8 },
 }));
+
+// --- Security headers ------------------------------------------------------
+app.use((req, res, next) => {
+  res.set('Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
+    "script-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; " +
+    "base-uri 'self'; form-action 'self'");
+  res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'same-origin');
+  res.set('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  next();
+});
+
+// --- CSRF ------------------------------------------------------------------
+// A per-session token is added to every rendered form and checked on every POST.
+app.use((req, res, next) => {
+  if (!req.session.csrf) req.session.csrf = crypto.randomBytes(24).toString('hex');
+  const send = res.send.bind(res);
+  res.send = (body) => {
+    if (typeof body === 'string' && body.indexOf('</form>') !== -1) {
+      body = body.replace(/<\/form>/g, `<input type="hidden" name="_csrf" value="${req.session.csrf}"></form>`);
+    }
+    return send(body);
+  };
+  next();
+});
+
+const isPost = (req) => req.method === 'POST' && !req.path.startsWith('/__');
+app.use((req, res, next) => {
+  if (!isPost(req)) return next();
+  const token = String((req.body && req.body._csrf) || '');
+  if (!req.session.csrf || token !== req.session.csrf) {
+    return res.status(403).send(views.errorPage({ user: null, build: MODE, message: 'الطلب ده مش صالح، جرّب تاني', status: 403 }));
+  }
+  next();
+});
+
+// --- Login rate limiting ---------------------------------------------------
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const loginAttempts = new Map();   // ip -> { fails, first, lockedUntil }
+
+function loginState(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec) return { fails: 0, lockedUntil: 0 };
+  if (rec.lockedUntil && rec.lockedUntil > now) return rec;
+  if (now - rec.first > LOGIN_WINDOW_MS) { loginAttempts.delete(ip); return { fails: 0, lockedUntil: 0 }; }
+  return rec;
+}
+function recordFail(ip) {
+  const now = Date.now();
+  const rec = loginState(ip);
+  const fails = (rec.fails || 0) + 1;
+  const first = rec.first && now - rec.first <= LOGIN_WINDOW_MS ? rec.first : now;
+  const lockedUntil = fails >= LOGIN_MAX_FAILS ? now + LOGIN_LOCK_MS : 0;
+  loginAttempts.set(ip, { fails, first, lockedUntil });
+  return { fails, lockedUntil };
+}
+function clearFails(ip) { loginAttempts.delete(ip); }
+
+function audit(kind, detail, req) {
+  try {
+    db.prepare('INSERT INTO audit_log (kind, detail, ip, created_at) VALUES (?, ?, ?, ?)')
+      .run(kind, String(detail || '').slice(0, 300), String((req && req.ip) || ''), new Date().toISOString());
+  } catch (e) { /* never let logging break a request */ }
+}
 
 function currentUser(req) {
   if (!req.session.userId) return null;
@@ -77,17 +152,36 @@ app.get('/login', (req, res) => res.send(views.loginPage({ user: currentUser(req
 app.post('/login', (req, res) => {
   const email = cleanInput(req.body.email).trim();
   const password = cleanInput(req.body.password);
-  const hash = hashPassword(password);
-  let user = null;
+  const ip = req.ip || 'unknown';
 
-  // Hardened build: the email and the hash are bound as parameters, never concatenated.
-  user = db.prepare('SELECT id, name, email, role FROM users WHERE email = ? AND password_hash = ?').get(email, hash);
+  const state = loginState(ip);
+  if (state.lockedUntil && state.lockedUntil > Date.now()) {
+    const mins = Math.ceil((state.lockedUntil - Date.now()) / 60000);
+    return res.status(429).send(views.loginPage({ user: null, build: MODE, email,
+      error: `محاولات كتير غلط. جرّب تاني بعد ${mins} دقيقة.` }));
+  }
 
-  if (!user) {
+  // Hardened build: the email is looked up as a bound parameter and the password
+  // is checked against that user's own salt. No SQL text is ever built from input.
+  const row = db.prepare('SELECT id, name, email, role, password_hash FROM users WHERE email = ?').get(email);
+  const ok = row ? verifyPassword(password, row.password_hash) : false;
+
+  if (!ok) {
+    const after = recordFail(ip);
+    audit('login_failed', `email=${email} fails=${after.fails}${after.lockedUntil ? ' locked' : ''}`, req);
+    if (after.lockedUntil) audit('login_locked', `email=${email}`, req);
     return res.status(401).send(views.loginPage({ user: null, build: MODE, email, error: 'البريد الإلكتروني أو كلمة السر مش صح.' }));
   }
-  req.session.userId = user.id;
-  res.redirect('/?flash=' + encodeURIComponent('أهلاً بيك، <span dir="ltr">' + user.name + '</span>'));
+
+  clearFails(ip);
+  audit('login_ok', `user=${row.email}`, req);
+  // New session id on every successful sign-in (no session fixation).
+  req.session.regenerate((err) => {
+    if (err) return res.status(500).send(views.errorPage({ user: null, build: MODE, message: 'حصلت مشكلة، جرّب تاني', status: 500 }));
+    req.session.userId = row.id;
+    req.session.csrf = crypto.randomBytes(24).toString('hex');
+    res.redirect('/?flash=' + encodeURIComponent('أهلاً بيك، <span dir="ltr">' + row.name + '</span>'));
+  });
 });
 
 app.get('/signup', (req, res) => res.send(views.signupPage({ user: currentUser(req), build: MODE, values: {} })));
@@ -103,10 +197,21 @@ app.post('/signup', (req, res) => {
   try {
     const userId = db.prepare('INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(name, email, hashPassword(password), 'customer', new Date().toISOString()).lastInsertRowid;
-    const number = 'EG-' + String(1100 + userId);
+    // Random, non-sequential account number (8 digits, retried on the rare clash).
+    let number = '';
+    for (let i = 0; i < 8; i += 1) {
+      const candidate = 'EG-' + String(crypto.randomInt(10000000, 99999999));
+      if (!db.prepare('SELECT 1 FROM accounts WHERE number = ?').get(candidate)) { number = candidate; break; }
+    }
+    if (!number) throw new Error('could not allocate an account number');
     db.prepare('INSERT INTO accounts (user_id, number, balance) VALUES (?, ?, ?)').run(userId, number, 100000);
-    req.session.userId = userId;
-    res.redirect('/?flash=' + encodeURIComponent('تم فتح الحساب. اتضاف 1,000 جنيه تجربة.'));
+    audit('signup', `user=${email}`, req);
+    req.session.regenerate((err) => {
+      if (err) return res.status(500).send(views.errorPage({ user: null, build: MODE, message: 'حصلت مشكلة، جرّب تاني', status: 500 }));
+      req.session.userId = userId;
+      req.session.csrf = crypto.randomBytes(24).toString('hex');
+      res.redirect('/?flash=' + encodeURIComponent('تم فتح الحساب. اتضاف 1,000 جنيه تجربة.'));
+    });
   } catch (err) {
     res.status(400).send(views.signupPage({ user: null, build: MODE, values, error: 'الإيميل ده متسجل قبل كده.' }));
   }
