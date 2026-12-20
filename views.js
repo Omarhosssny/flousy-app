@@ -99,7 +99,6 @@ function loginPage({ error, email, user, build }) {
           <label>كلمة السر<input type="password" name="password" autocomplete="off" dir="ltr"></label>
           <button class="btn full" type="submit">دخول</button>
         </form>
-        <p class="hint">حساب تجريبي: ${ltr('omar@payslip.test / Omar@2026')}</p>
         <p class="hint">معندكش حساب؟ <a href="/signup">افتح واحد</a>.</p>
       </div>
     </section>`,
