@@ -17,7 +17,7 @@ const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const app = express();
-app.set('trust proxy', 1);          // Render terminates TLS in front of us
+app.set('trust proxy', 2);          // Cloudflare edge + Render proxy in front of us
 app.use(express.urlencoded({ extended: false }));
 // Strip invisible bidi / zero-width characters that ride along with a paste on
 // an RTL page; they are never part of a real address or password.
@@ -76,7 +76,7 @@ app.use((req, res, next) => {
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
-const loginAttempts = new Map();   // ip -> { fails, first, lockedUntil }
+const loginAttempts = new Map();   // key ('ip:<addr>' | 'em:<email>') -> { fails, first, lockedUntil }
 
 function loginState(ip) {
   const now = Date.now();
@@ -153,10 +153,18 @@ app.post('/login', (req, res) => {
   const email = cleanInput(req.body.email).trim();
   const password = cleanInput(req.body.password);
   const ip = req.ip || 'unknown';
+  const ipKey = `ip:${ip}`;
+  const emKey = `em:${email.toLowerCase()}`;
 
-  const state = loginState(ip);
-  if (state.lockedUntil && state.lockedUntil > Date.now()) {
-    const mins = Math.ceil((state.lockedUntil - Date.now()) / 60000);
+  // Locked either by this client address or by repeated failures on this account.
+  const nowMs = Date.now();
+  const lockedUntil = Math.max(
+    ...[loginState(ipKey), loginState(emKey)]
+      .map((st) => (st.lockedUntil && st.lockedUntil > nowMs ? st.lockedUntil : 0)),
+  );
+  if (lockedUntil > nowMs) {
+    const mins = Math.ceil((lockedUntil - nowMs) / 60000);
+    audit('login_locked', `email=${email} ip=${ip}`, req);
     return res.status(429).send(views.loginPage({ user: null, build: MODE, email,
       error: `محاولات كتير غلط. جرّب تاني بعد ${mins} دقيقة.` }));
   }
@@ -167,13 +175,17 @@ app.post('/login', (req, res) => {
   const ok = row ? verifyPassword(password, row.password_hash) : false;
 
   if (!ok) {
-    const after = recordFail(ip);
-    audit('login_failed', `email=${email} fails=${after.fails}${after.lockedUntil ? ' locked' : ''}`, req);
-    if (after.lockedUntil) audit('login_locked', `email=${email}`, req);
+    const afterIp = recordFail(ipKey);
+    const afterEm = recordFail(emKey);
+    audit('login_failed', `email=${email} ip=${ip} fails_ip=${afterIp.fails} fails_email=${afterEm.fails}`, req);
+    if (afterIp.lockedUntil || afterEm.lockedUntil) {
+      audit('login_locked', `email=${email} ip=${ip}`, req);
+    }
     return res.status(401).send(views.loginPage({ user: null, build: MODE, email, error: 'البريد الإلكتروني أو كلمة السر مش صح.' }));
   }
 
-  clearFails(ip);
+  clearFails(ipKey);
+  clearFails(emKey);
   audit('login_ok', `user=${row.email}`, req);
   // New session id on every successful sign-in (no session fixation).
   req.session.regenerate((err) => {
